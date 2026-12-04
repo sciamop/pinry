@@ -24,7 +24,7 @@ class SimilarByVectorTests(APITestCase):
         Pin.objects.filter(id=self.secret.id).update(private=True)
         for pin, vec in [(self.query, _vec(1)), (self.near, _vec(1, 0.1)), (self.mid, _vec(1, 1)),
                          (self.far, _vec(0, 1)), (self.secret, _vec(1, 0.01))]:
-            PinEmbedding.objects.create(pin=pin, model=vectors.MODEL, vec=vec)
+            PinEmbedding.objects.create(pin=pin, model=vectors.model(), vec=vec)
 
     def similar(self, pin, limit=12):
         r = self.client.get(reverse("pin-similar", args=[pin.id]) + "?limit=%d" % limit)
@@ -50,7 +50,7 @@ class SimilarByVectorTests(APITestCase):
     def test_new_vectors_are_picked_up_without_a_restart(self):
         self.similar(self.query)
         newest = create_pin(self.me, create_image(), [])
-        PinEmbedding.objects.create(pin=newest, model=vectors.MODEL, vec=_vec(1, 0.001))
+        PinEmbedding.objects.create(pin=newest, model=vectors.model(), vec=_vec(1, 0.001))
         self.assertEqual(self.similar(self.query)["results"][0]["id"], newest.id)
 
     def test_vectors_from_another_model_are_ignored(self):

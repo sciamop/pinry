@@ -8,6 +8,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import viewsets, mixins, routers
 from rest_framework.decorators import action
 from rest_framework.filters import SearchFilter, OrderingFilter
+from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 from rest_framework.schemas import AutoSchema
 from rest_framework.viewsets import GenericViewSet
@@ -182,6 +183,33 @@ class TagViewSet(viewsets.GenericViewSet):
         return Response({'deleted': count, 'tags': deleted_names})
 
 
+class PinEmbeddingViewSet(viewsets.ViewSet):
+    """
+    Staff only: how CLIP vectors for "similar" get in. scripts/embed_pins.py asks which pins have no
+    vector (and which model to use), embeds their images on another machine (Pinry has no torch)
+    and posts the vectors back.
+    """
+    permission_classes = [IsAdminUser]
+
+    @action(detail=False, methods=['get'])
+    def missing(self, request):
+        """{model, dim, pins: [{id, image}]}: every pin without a vector from the server's model."""
+        pins = []
+        for pin in vectors.missing():
+            sized = {t.size: t for t in pin.image.thumbnail_set.all()}
+            source = sized.get('standard', pin.image)
+            pins.append({'id': pin.id, 'image': request.build_absolute_uri(source.image.url)})
+        return Response({'model': vectors.model(), 'dim': vectors.dim(), 'pins': pins})
+
+    def create(self, request):
+        """Body {model, vectors: {pin id: base64 float32}}. All or nothing; 400 with `error` if any is bad."""
+        try:
+            stored, skipped = vectors.store(request.data.get('model'), request.data.get('vectors'))
+        except ValueError as e:
+            return Response({'error': str(e)}, status=400)
+        return Response({'stored': stored, 'skipped_pins': skipped})
+
+
 drf_router = routers.DefaultRouter()
 drf_router.register(r'pins', PinViewSet, basename="pin")
 drf_router.register(r'images', ImageViewSet)
@@ -189,3 +217,4 @@ drf_router.register(r'boards', BoardViewSet, basename="board")
 drf_router.register(r'tags-auto-complete', TagAutoCompleteViewSet)
 drf_router.register(r'boards-auto-complete', BoardAutoCompleteViewSet, basename="board")
 drf_router.register(r'tags', TagViewSet, basename="tag")
+drf_router.register(r'pin-embeddings', PinEmbeddingViewSet, basename="pin-embedding")

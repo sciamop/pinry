@@ -1,109 +1,142 @@
 #!/usr/bin/env python3
-"""Give every pin a CLIP image vector, for vector "similar" (core/vectors.py). Runs on the HOST, not in the
-Pinry container, so torch stays out of the image; it writes straight into Pinry's SQLite database.
+"""Give every pin a CLIP image vector, for "similar" (core/vectors.py). Runs on a machine with torch, not
+on the Pinry server: it asks Pinry (as a staff user) which pins have no vector and which model the server
+wants, downloads those images, embeds them and posts the vectors back.
 
-    python -I scripts/embed_pins.py --db /mnt/data/pinry-staging/production.db \
-        --media /mnt/data/pinry-staging/static/media
+    python scripts/embed_pins.py --api http://192.168.68.76:9002 --token-file ~/.config/pinry/staging-vectors-token
 
-Only pins with no vector are done, so it is cheap to run every few minutes from a timer, or as a
-service with --watch 10 (model stays loaded; new pins get a vector within seconds). Pins whose image
-can't be read are listed in <db>.embed-skip.json and not retried.
+The first run does every pin; after that only new ones. With nothing missing it is one request and the model
+is never loaded, so it is cheap to run from a timer (or keep it running with --watch SECONDS). Images that
+are gone or can't be decoded are remembered in ~/.cache/pinry-embed/<host>.skip.json and not retried.
+Needs: numpy, Pillow, requests, torch, open_clip_torch.
 """
 import argparse
+import base64
+import io
 import json
-import sqlite3
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 import numpy as np
 
-MODEL_NAME, PRETRAINED = "ViT-B-32", "laion2b_s34b_b79k"
-MODEL = f"{MODEL_NAME}/{PRETRAINED}"      # must equal core.vectors.MODEL
-BATCH = 64
+BATCH = 32
 
 
-def pending(conn, skip):
-    """[(pin_id, image path relative to MEDIA_ROOT)] of pins without a vector from MODEL, oldest first."""
-    rows = conn.execute(
-        "SELECT p.id, i.image FROM core_pin p JOIN django_images_image i ON i.id = p.image_id "
-        "LEFT JOIN core_pinembedding e ON e.pin_id = p.id AND e.model = ? "
-        "WHERE e.pin_id IS NULL ORDER BY p.id", (MODEL,)).fetchall()
-    return [r for r in rows if r[0] not in skip]
+class BadImage(Exception):
+    """This pin's image is gone or unreadable: skip it for good (unlike a network error, which is retried)."""
 
 
-def store(conn, pin_ids, vecs):
-    """Save L2-normalised float32 vectors; replaces any older vector of a pin (e.g. from another model)."""
-    vecs = np.asarray(vecs, np.float32)
-    vecs = vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
-    with conn:
-        # Only for pins that still exist, checked in the same statement: a pin deleted while its batch was
-        # being embedded must not get a vector back (deleting a pin cascades to its vector in Django).
-        conn.executemany(
-            "INSERT OR REPLACE INTO core_pinembedding (pin_id, model, vec, created) "
-            "SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM core_pin WHERE id = ?)",
-            [(int(p), MODEL, v.astype("<f4").tobytes(), now, int(p)) for p, v in zip(pin_ids, vecs)])
+class Pinry:
+    def __init__(self, api, token, session=None):
+        if session is None:
+            import requests
+            session = requests.Session()
+        self.api = api.rstrip("/")
+        self.session = session
+        self.session.headers["Authorization"] = f"Token {token}"
+
+    def missing(self):
+        """{model, dim, pins: [{id, image}]}"""
+        r = self.session.get(f"{self.api}/api/v2/pin-embeddings/missing/", timeout=120)
+        r.raise_for_status()
+        return r.json()
+
+    def image(self, url):
+        from PIL import Image
+        r = self.session.get(url, timeout=60)
+        if r.status_code in (404, 410):
+            raise BadImage(f"HTTP {r.status_code}")
+        r.raise_for_status()
+        try:
+            with Image.open(io.BytesIO(r.content)) as im:
+                return im.convert("RGB")
+        except (OSError, ValueError) as e:            # not an image / truncated
+            raise BadImage(str(e))
+
+    def post(self, model, vecs):
+        """vecs {pin id: vector}; the server normalises and stores them. Returns {stored, skipped_pins}."""
+        body = {"model": model, "vectors": {
+            str(pid): base64.b64encode(np.asarray(v, "<f4").tobytes()).decode() for pid, v in vecs.items()}}
+        r = self.session.post(f"{self.api}/api/v2/pin-embeddings/", json=body, timeout=120)
+        if r.status_code == 400:
+            raise RuntimeError(f"server refused vectors: {r.json().get('error')}")
+        r.raise_for_status()
+        return r.json()
 
 
-def run(conn, media, embed, skip_path, log=print):
-    """Embed every pending pin. embed(list of PIL images) -> array of vectors. Returns how many were stored."""
-    from PIL import Image
-
+def run(pinry, make_embedder, skip_path, log=print, batch=BATCH):
+    """Embed and post every pin the server lists as missing. make_embedder(model name) -> embed(list of PIL
+    images) -> array of vectors; called only if there is work. Returns how many vectors were stored."""
+    data = pinry.missing()
     skip = set(json.loads(skip_path.read_text())) if skip_path.exists() else set()
-    todo = pending(conn, skip)
-    done = 0
-    for i in range(0, len(todo), BATCH):
+    todo = [p for p in data["pins"] if p["id"] not in skip]
+    if not todo:
+        return 0
+    log(f"{len(todo)} pins to embed with {data['model']}")
+    embed = make_embedder(data["model"])
+    done, started = 0, time.monotonic()
+    for i in range(0, len(todo), batch):
         ids, images = [], []
-        for pin_id, rel in todo[i:i + BATCH]:
+        for p in todo[i:i + batch]:
             try:
-                with Image.open(media / rel) as im:
-                    images.append(im.convert("RGB"))
-                ids.append(pin_id)
-            except (OSError, ValueError) as e:          # missing / truncated / not an image
-                log(f"skip pin {pin_id}: {e}")
-                skip.add(pin_id)
+                images.append(pinry.image(p["image"]))
+                ids.append(p["id"])
+            except BadImage as e:
+                log(f"skip pin {p['id']}: {e}")
+                skip.add(p["id"])
         if images:
-            store(conn, ids, embed(images))
-            done += len(ids)
+            done += pinry.post(data["model"], dict(zip(ids, embed(images))))["stored"]
+        skip_path.parent.mkdir(parents=True, exist_ok=True)
         skip_path.write_text(json.dumps(sorted(skip)))
-        if done and done % 1024 < BATCH:
-            log(f"{done}/{len(todo)} embedded")
+        rate = done / max(time.monotonic() - started, 1e-9)
+        log(f"  {min(i + batch, len(todo))}/{len(todo)}  {rate:.1f}/s")
     return done
 
 
-def clip_embedder():
-    import open_clip
-    import torch
+def clip_embedder(device="cpu"):
+    """make_embedder for run(): loads the server's open_clip model ("<arch>/<pretrained>") once per name."""
+    loaded = {}
 
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    model, _, pre = open_clip.create_model_and_transforms(MODEL_NAME, pretrained=PRETRAINED, device=dev)
-    model.eval()
+    def make(name):
+        if name not in loaded:
+            import open_clip
+            import torch
+            arch, pretrained = name.split("/", 1)
+            model, _, pre = open_clip.create_model_and_transforms(arch, pretrained=pretrained, device=device)
+            model.eval()
 
-    def embed(images):
-        with torch.no_grad():
-            return model.encode_image(torch.stack([pre(im) for im in images]).to(dev)).float().cpu().numpy()
-    return embed
+            def embed(images):
+                with torch.inference_mode():
+                    x = torch.stack([pre(im) for im in images]).to(device)
+                    return model.encode_image(x).float().cpu().numpy()
+            loaded[name] = embed
+        return loaded[name]
+    return make
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--db", type=Path, required=True)
-    ap.add_argument("--media", type=Path, required=True)
-    ap.add_argument("--watch", type=float, metavar="SECONDS",
-                    help="keep running with the model loaded, checking for new pins this often")
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--api", required=True, help="Pinry base URL, e.g. https://pinry.example.com")
+    ap.add_argument("--token-file", type=Path, required=True, help="API token of a staff user")
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--watch", type=float, metavar="SECONDS", help="keep running, checking this often")
     a = ap.parse_args()
-    conn = sqlite3.connect(a.db, timeout=60)
-    skip_path = a.db.with_name(a.db.name + ".embed-skip.json")
-    if not a.watch and not pending(conn, set(json.loads(skip_path.read_text())) if skip_path.exists() else set()):
-        return                                           # nothing new: don't load the model
-    embed = clip_embedder()
+    pinry = Pinry(a.api, a.token_file.expanduser().read_text().strip())
+    skip_path = Path.home() / ".cache/pinry-embed" / f"{urlparse(a.api).netloc}.skip.json"
+    make = clip_embedder(a.device)
     while True:
         t = time.time()
-        n = run(conn, a.media, embed, skip_path)
+        try:
+            n = run(pinry, make, skip_path, log=lambda *m: print(*m, file=sys.stderr, flush=True))
+        except Exception as e:                       # server down etc.: a one-shot run fails, a watcher waits
+            if not a.watch:
+                raise
+            print(f"error: {e}", file=sys.stderr, flush=True)
+            n = 0
         if n:
-            print(f"embedded {n} pins in {time.time() - t:.0f}s", file=sys.stderr, flush=True)
+            print(f"stored {n} vectors in {time.time() - t:.0f}s", file=sys.stderr, flush=True)
         if not a.watch:
             return
         time.sleep(a.watch)

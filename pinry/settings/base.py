@@ -115,6 +115,11 @@ ALLOW_NEW_REGISTRATIONS = True
 # Set to False to force users to login before seeing any pins.
 PUBLIC = True
 
+# "Similar" ranks pins by CLIP image vectors from this open_clip model ("<architecture>/<pretrained tag>").
+# Vectors are made outside Pinry by scripts/embed_pins.py, which asks the server for this name; only vectors
+# of this model are used, so changing it means re-embedding (until then, similar falls back to shared tags).
+VECTOR_MODEL = "ViT-L-14/laion2b_s32b_b82k"
+
 AUTHENTICATION_BACKENDS = [
     'users.auth.backends.CombinedAuthBackend',
     'django.contrib.auth.backends.ModelBackend',
