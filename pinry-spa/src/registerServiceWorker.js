@@ -20,7 +20,9 @@ if (process.env.NODE_ENV === 'production') {
       console.log('New content is downloading.');
     },
     updated() {
-      console.log('New content is available; please refresh.');
+      // the new service worker is already active (skipWaiting): reload once to run the new build
+      console.log('New content is available; reloading.');
+      window.location.reload();
     },
     offline() {
       console.log('No internet connection found. App is running in offline mode.');

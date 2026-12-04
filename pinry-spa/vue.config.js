@@ -22,6 +22,12 @@ module.exports = {
     appleMobileWebAppStatusBarStyle: 'black',
     // configure the workbox plugin
     workboxPluginMode: 'GenerateSW',
+    // A new build takes over at once instead of waiting until every Pinry tab is closed
+    // (with the defaults, a normal reload kept serving the old app from the cache).
+    workboxOptions: {
+      skipWaiting: true,
+      clientsClaim: true,
+    },
     iconPaths: {
       favicon32: 'favicon.png',
       favicon16: 'favicon.png',

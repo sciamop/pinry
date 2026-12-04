@@ -236,3 +236,14 @@ def delete_pin_images(sender, instance, **kwargs):
         instance.image.delete()
     except Image.DoesNotExist:
         pass
+
+
+class PinEmbedding(models.Model):
+    """One CLIP image vector per pin, written by scripts/embed_pins.py (outside Django: torch stays out of the image).
+
+    vec is float32 little-endian, L2-normalised. Only vectors from the same `model` are compared.
+    """
+    pin = models.OneToOneField(Pin, on_delete=models.CASCADE, primary_key=True, related_name="embedding")
+    model = models.CharField(max_length=64)
+    vec = models.BinaryField()
+    created = models.DateTimeField(auto_now_add=True)

@@ -23,8 +23,11 @@ then
     python manage.py migrate --noinput
 fi
 
-# Fix all settings after all commands are run
-chown -R www-data:www-data /data
+# Give www-data anything it doesn't own yet, skipping the media tree: gunicorn (www-data) writes every
+# image and thumbnail there itself, and walking it costs minutes on a cold spinning disk once it holds
+# tens of thousands of pins (a blanket `chown -R` was worse still: it rewrote every file on each start).
+chown www-data:www-data /data/static/media 2>/dev/null || true
+find /data -path /data/static/media -prune -o \( ! -user www-data -o ! -group www-data \) -exec chown -h www-data:www-data {} +
 
 # Auto-tag cron (daily at 3 AM UTC; set AUTO_TAG_CRON_ENABLED=false to disable)
 if [ "${AUTO_TAG_CRON_ENABLED:-true}" = "true" ]; then

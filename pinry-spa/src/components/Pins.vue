@@ -7,27 +7,45 @@
       @mouseleave="hideToggleOnHover"
     >
       <transition name="fade">
-        <div v-if="!toggleHidden" class="layout-toggle-control">
-          <button
-            class="layout-toggle-btn"
-            :class="{ active: layoutMode === 'masonry' }"
-            @click="setLayoutMode('masonry')"
-            title="Masonry view"
-          >
-            <img src="/img/icons/mortar-icon.png" alt="Masonry" class="toggle-icon toggle-icon-img" />
-          </button>
-          <button
-            class="layout-toggle-btn"
-            :class="{ active: layoutMode === 'single' }"
-            @click="setLayoutMode('single')"
-            title="FFFFound view"
-          >
-            <svg class="toggle-icon toggle-icon-svg" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-              <rect x="5" y="1" width="14" height="5" rx="1" />
-              <rect x="5" y="8" width="14" height="8" rx="1" />
-              <rect x="5" y="18" width="14" height="5" rx="1" />
-            </svg>
-          </button>
+        <div v-if="!toggleHidden" class="layout-toggle-row">
+          <!-- shuffle is an action, not a view mode: its own button, left of the view toggle -->
+          <div class="layout-toggle-control">
+            <button
+              class="layout-toggle-btn"
+              @click="shuffle"
+              title="Shuffle"
+            >
+              <svg class="toggle-icon toggle-icon-stroke" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                <polyline points="16 3 21 3 21 8" />
+                <line x1="4" y1="20" x2="21" y2="3" />
+                <polyline points="21 16 21 21 16 21" />
+                <line x1="15" y1="15" x2="21" y2="21" />
+                <line x1="4" y1="4" x2="9" y2="9" />
+              </svg>
+            </button>
+          </div>
+          <div class="layout-toggle-control">
+            <button
+              class="layout-toggle-btn"
+              :class="{ active: layoutMode === 'masonry' }"
+              @click="setLayoutMode('masonry')"
+              title="Masonry view"
+            >
+              <img src="/img/icons/mortar-icon.png" alt="Masonry" class="toggle-icon toggle-icon-img" />
+            </button>
+            <button
+              class="layout-toggle-btn"
+              :class="{ active: layoutMode === 'single' }"
+              @click="setLayoutMode('single')"
+              title="FFFFound view"
+            >
+              <svg class="toggle-icon toggle-icon-svg" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                <rect x="5" y="1" width="14" height="5" rx="1" />
+                <rect x="5" y="8" width="14" height="8" rx="1" />
+                <rect x="5" y="18" width="14" height="5" rx="1" />
+              </svg>
+            </button>
+          </div>
         </div>
       </transition>
     </div>
@@ -197,6 +215,7 @@ function initialData() {
     blocks: [],
     blocksMap: {},
     layoutMode: localStorage.getItem('pinry-layout-mode') || 'masonry',
+    shuffleSeed: null,
     toggleHidden: true,
     toggleFadeTimeout: null,
     togglePlaceholderHovered: false,
@@ -316,6 +335,12 @@ export default {
     setLayoutMode(mode) {
       this.layoutMode = mode;
       localStorage.setItem('pinry-layout-mode', mode);
+    },
+    shuffle() {
+      // an action, not a mode: every click deals a fresh random order (reload for newest first)
+      this.shuffleSeed = Math.floor(Math.random() * 2147483000) + 1;
+      window.scrollTo(0, 0);
+      this.reset();
     },
     handleToggleScroll() {
       this.toggleHidden = false;
@@ -468,6 +493,9 @@ export default {
       // Preserve inline search state across resets
       data.inlineTagFilter = this.inlineTagFilter;
       data.inlineSearchQuery = this.inlineSearchQuery;
+      data.shuffleSeed = this.shuffleSeed;
+      data.toggleHidden = this.toggleHidden; // don't yank the buttons out from under the cursor
+      data.togglePlaceholderHovered = this.togglePlaceholderHovered;
       data.inlineSearchFocused = this.inlineSearchFocused;
       data.allTags = this.allTags;
       Object.entries(data).forEach(
@@ -484,17 +512,20 @@ export default {
       }
       this.status.loading = true;
       let promise;
+      const last = this.blocks[this.blocks.length - 1];
+      const seed = this.shuffleSeed;
+      const beforeId = last && !seed ? last.id : null; // shuffled lists page by offset in the seeded order
       const effectiveTagFilter = this.inlineTagFilter || this.pinFilters.tagFilter;
       if (effectiveTagFilter) {
-        promise = API.fetchPins(this.status.offset, effectiveTagFilter, null, null);
+        promise = API.fetchPins(this.status.offset, effectiveTagFilter, null, null, beforeId, seed);
       } else if (this.pinFilters.userFilter) {
-        promise = API.fetchPins(this.status.offset, null, this.pinFilters.userFilter, null);
+        promise = API.fetchPins(this.status.offset, null, this.pinFilters.userFilter, null, beforeId, seed);
       } else if (this.pinFilters.boardFilter) {
         const prevPromise = API.Board.get(this.pinFilters.boardFilter);
         promise = prevPromise.then(
           (resp) => {
             this.editorMeta.currentBoard = resp.data;
-            return API.fetchPins(this.status.offset, null, null, this.pinFilters.boardFilter);
+            return API.fetchPins(this.status.offset, null, null, this.pinFilters.boardFilter, beforeId, seed);
           },
         );
       } else if (this.pinFilters.idFilter) {
@@ -502,12 +533,13 @@ export default {
       } else if (this.pinFilters.similarToPin) {
         promise = API.Pin.fetchSimilar(this.pinFilters.similarToPin, 48);
       } else {
-        promise = API.fetchPins(this.status.offset);
+        promise = API.fetchPins(this.status.offset, null, null, null, beforeId, seed);
       }
       promise.then(
         (resp) => {
           const { results, next } = resp.data;
-          let newBlocks = this.buildBlocks(results);
+          // never show a pin twice, whatever the server returns
+          let newBlocks = this.buildBlocks(results).filter(item => !this.blocksMap[item.id]);
           newBlocks.forEach(
             (item) => { this.blocksMap[item.id] = item; },
           );
@@ -630,10 +662,16 @@ $avatar-height: 30px;
   position: fixed;
   top: 20px;
   right: 20px;
-  width: 76px;
+  width: 122px;
   height: 32px;
   z-index: 20;
   cursor: pointer;
+}
+
+.layout-toggle-row {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .layout-toggle-control {
@@ -669,6 +707,18 @@ $avatar-height: 30px;
 
   .active & {
     fill: #ff42ff;
+  }
+}
+
+.toggle-icon-stroke {
+  fill: none;
+  stroke: #ffffff;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+
+  .active & {
+    stroke: #ff42ff;
   }
 }
 

@@ -114,14 +114,23 @@ const Pin = {
 };
 
 
-function fetchPins(offset, tagFilter, userFilter, boardFilter) {
+function fetchPins(offset, tagFilter, userFilter, boardFilter, beforeId, shuffleSeed) {
   const url = `${API_PREFIX}pins/`;
   const queryArgs = {
     format: 'json',
     ordering: '-id',
-    limit: 48,
+    limit: 100,
     offset,
   };
+  if (shuffleSeed) {
+    // random order, fixed for this seed, so plain offset paging walks it without repeats
+    delete queryArgs.ordering;
+    queryArgs.shuffle = shuffleSeed;
+  } else if (beforeId) {
+    // Page by id, not position: pins added at the top while scrolling would otherwise repeat.
+    queryArgs.id__lt = beforeId;
+    queryArgs.offset = 0;
+  }
   if (tagFilter) queryArgs.tags__name = tagFilter;
   if (userFilter) queryArgs.submitter__username = userFilter;
   if (boardFilter) queryArgs.pins__id = boardFilter;
